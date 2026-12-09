@@ -81,13 +81,17 @@ def instance_identity(timeout: float = 1.0) -> dict:
 class PostgresStore:
     """Notes in PostgreSQL, one short-lived connection per request (the tier is small and stateless)."""
 
-    def __init__(self, host: str, dbname: str, secret_arn: str, region: str):
+    def __init__(
+        self, host: str, dbname: str, secret_arn: str, region: str, sslmode: str = "require", read_secret=None
+    ):
         self.host, self.dbname, self.secret_arn, self.region = host, dbname, secret_arn, region
+        self.sslmode = sslmode
+        self._read_secret = read_secret or self._read_secret_with_cli
         self._creds: dict | None = None
         self._lock = threading.Lock()
         self._schema_ready = False
 
-    def _read_secret(self) -> dict:
+    def _read_secret_with_cli(self) -> dict:
         out = subprocess.run(  # noqa: S603 (fixed argv, no shell)
             [  # noqa: S607 (the AWS CLI is on PATH on Amazon Linux)
                 "aws",
@@ -123,7 +127,7 @@ class PostgresStore:
                     dbname=self.dbname,
                     user=creds["username"],
                     password=creds["password"],
-                    sslmode="require",
+                    sslmode=self.sslmode,
                     connect_timeout=3,
                 )
             except psycopg2.OperationalError as exc:
