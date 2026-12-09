@@ -14,7 +14,7 @@ alternatives and costs, a Well-Architected checklist, and how each requirement i
 would expect a reviewer to question are written up as ADRs:
 [endpoints instead of NAT](docs/adr/0001-endpoints-instead-of-nat.md),
 [single-AZ database](docs/adr/0002-single-az-database.md) and
-[HTTP in the rehearsal](docs/adr/0003-http-in-the-rehearsal.md).
+[HTTP in the rehearsal](docs/adr/0003-http-in-the-rehearsal.md). Each alarm has a runbook in [docs/runbooks.md](docs/runbooks.md).
 
 ## What the rehearsal proves
 
