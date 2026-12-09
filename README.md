@@ -41,4 +41,4 @@ scripts/     ssm-run.sh: run a command on an instance through SSM and return its
 .github/     ci.yml (tests, shellcheck, terraform validate, Checkov, Gitleaks); rehearsal.yml (the AWS run)
 ```
 
-AI-assisted implementation (Claude); design decisions and runs reviewed by the author. MIT licensed.
+MIT licensed.
