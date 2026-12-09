@@ -1,0 +1,46 @@
+#cloud-config
+# Rendered by Terraform (app.tf). The app tier has no route to the internet: dnf reaches the Amazon Linux
+# repositories through the S3 gateway endpoint, and the app reads its database secret through the Secrets Manager
+# interface endpoint.
+packages:
+  - python3-psycopg2
+
+write_files:
+  - path: /opt/keystone/keystone_app.py
+    permissions: "0755"
+    encoding: b64
+    content: ${base64encode(app_py)}
+  - path: /etc/systemd/system/keystone-app.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Keystone app tier
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      User=keystone
+      Environment=AWS_REGION=${region}
+      Environment=DB_HOST=${db_host}
+      Environment=DB_NAME=${db_name}
+      Environment=DB_SECRET_ARN=${secret_arn}
+      Environment=PORT=8080
+      ExecStart=/usr/bin/python3 /opt/keystone/keystone_app.py
+      Restart=always
+      RestartSec=2
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+      ProtectKernelTunables=true
+      ProtectControlGroups=true
+      RestrictSUIDSGID=true
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - useradd --system --no-create-home --shell /sbin/nologin keystone
+  - systemctl daemon-reload
+  - systemctl enable --now keystone-app
+  - touch /var/lib/cloud/instance/keystone-ready

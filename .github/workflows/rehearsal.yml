@@ -1,0 +1,341 @@
+name: rehearsal
+
+# Manual only. Creates the three-tier stack (ALB, Auto Scaling group, RDS PostgreSQL) in the sandbox account,
+# checks the topology and the security boundaries, exercises the app through the load balancer, kills an
+# instance under traffic, loads the tier until it scales out, then destroys everything and fails if anything
+# tagged Project=keystone is left. About 45 minutes; the paid part is a few cents of VPC endpoints.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: rehearse (create, test, destroy) or destroy-only (clean up after an interrupted run)
+        type: choice
+        options: [rehearse, destroy-only]
+        default: rehearse
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-sandbox
+  cancel-in-progress: false
+
+env:
+  TF_DIR: terraform
+
+jobs:
+  keystone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    environment: aws-sandbox
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_VAR_region: ${{ vars.AWS_REGION }}
+      TF_VAR_permissions_boundary_arn: ${{ vars.PERMISSIONS_BOUNDARY_ARN }}
+      TF_VAR_run_id: ${{ github.run_id }}
+      # The app is single-process Python, so one busy request saturates one of the two vCPUs: 50% per instance
+      # is the ceiling under load. The drill tracks 30% so it can actually cross the target.
+      TF_VAR_cpu_target: "30"
+      TF_IN_AUTOMATION: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with: { terraform_version: 1.16.7, terraform_wrapper: false }
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }} # a secret so the log masks the account ID
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: keystone-${{ github.run_id }}
+          mask-aws-account-id: true
+          role-duration-seconds: 3600
+      - run: mkdir -p reports
+
+      - name: Terraform init (state in the sandbox bucket)
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=keystone/terraform.tfstate" \
+            -backend-config="region=$AWS_REGION"
+
+      - name: Apply (load balancer open to this runner only)
+        if: inputs.mode == 'rehearse'
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          ip=$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
+          echo "::add-mask::$ip"
+          TF_VAR_allowed_client_cidrs=$(printf '["%s/32"]' "$ip")
+          TF_VAR_expires_at=$(date -u -d '+1 day' +%F)
+          { echo "TF_VAR_allowed_client_cidrs=$TF_VAR_allowed_client_cidrs"; echo "TF_VAR_expires_at=$TF_VAR_expires_at"; } >> "$GITHUB_ENV"
+          export TF_VAR_allowed_client_cidrs TF_VAR_expires_at
+          start=$SECONDS
+          # The Auto Scaling group waits for two healthy targets, so a finished apply means the app is serving.
+          terraform apply -input=false -auto-approve -no-color > ../reports/terraform-apply.log
+          echo "APPLY_SECONDS=$(( SECONDS - start ))" >> "$GITHUB_ENV"
+          tail -1 ../reports/terraform-apply.log
+          for o in alb_dns alb_arn_suffix tg_arn tg_arn_suffix asg_name db_identifier alb_logs_bucket vpc_id; do
+            echo "${o^^}=$(terraform output -raw "$o")" >> "$GITHUB_ENV"
+          done
+
+      - name: "Topology: two AZs, private tiers, no NAT, no internet egress"
+        if: inputs.mode == 'rehearse'
+        run: |
+          set -o pipefail
+          ids=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \
+            --query 'AutoScalingGroups[0].Instances[].InstanceId' --output text)
+          read -r -a inst <<< "$ids"
+          echo "FIRST_INSTANCE=${inst[0]}" >> "$GITHUB_ENV"
+          desc() { aws ec2 describe-instances --instance-ids "${inst[@]}" --query "$1" --output text; }
+          azs=$(desc 'Reservations[].Instances[].Placement.AvailabilityZone' | tr '\t' '\n' | sort -u | wc -l)
+          public_ips=$(desc 'Reservations[].Instances[].PublicIpAddress' | wc -w)
+          imds=$(desc 'Reservations[].Instances[].MetadataOptions.HttpTokens' | tr '\t' '\n' | sort -u)
+          healthy=$(aws elbv2 describe-target-health --target-group-arn "$TG_ARN" \
+            --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text)
+          read -r db_public db_enc db_multiaz <<< "$(aws rds describe-db-instances --db-instance-identifier "$DB_IDENTIFIER" \
+            --query 'DBInstances[0].[PubliclyAccessible,StorageEncrypted,MultiAZ]' --output text)"
+          db_sg_cidr_rules=$(aws ec2 describe-security-groups --filters Name=vpc-id,Values="$VPC_ID" Name=group-name,Values=keystone-db \
+            --query 'length(SecurityGroups[0].IpPermissions[].IpRanges[])' --output text)
+          nat=$(aws ec2 describe-nat-gateways --filter Name=vpc-id,Values="$VPC_ID" Name=state,Values=pending,available \
+            --query 'length(NatGateways)' --output text)
+          until [ "$(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=${inst[0]}" \
+                     --query 'InstanceInformationList[0].PingStatus' --output text)" = Online ]; do
+            (( SECONDS > 600 )) && { echo "SSM never came online"; exit 1; }; sleep 5
+          done
+          # From inside the app tier: packages came in through the S3 endpoint; the open internet is unreachable.
+          ./scripts/ssm-run.sh "${inst[0]}" 'rpm -q python3-psycopg2 && systemctl is-active keystone-app' | tee reports/instance-check.txt
+          egress=$(./scripts/ssm-run.sh "${inst[0]}" 'curl -s -o /dev/null -w "%{http_code}" -m 5 https://checkip.amazonaws.com || true')
+          python3 - "$azs" "$public_ips" "$imds" "$healthy" "$db_public" "$db_enc" "$db_multiaz" "$db_sg_cidr_rules" "$nat" "$egress" <<'PY' | tee reports/topology.json
+          import json, sys
+          azs, pub, imds, healthy, db_pub, db_enc, db_maz, db_cidr, nat, egress = sys.argv[1:]
+          print(json.dumps({
+              "healthy_targets": int(healthy),
+              "instances_in_distinct_azs": int(azs),
+              "instances_with_public_ip": int(pub),
+              "imds_http_tokens": imds,
+              "db_publicly_accessible": db_pub == "True",
+              "db_storage_encrypted": db_enc == "True",
+              "db_multi_az": db_maz == "True",
+              "db_sg_cidr_rules": int(db_cidr),
+              "nat_gateways": int(nat),
+              "app_tier_internet_http_code": egress.strip() or "000",
+          }, indent=1))
+          PY
+          python3 - <<'PY'
+          import json
+          t = json.load(open("reports/topology.json"))
+          ok = (t["healthy_targets"] >= 2 and t["instances_in_distinct_azs"] == 2 and t["instances_with_public_ip"] == 0
+                and t["imds_http_tokens"] == "required" and not t["db_publicly_accessible"] and t["db_storage_encrypted"]
+                and t["db_sg_cidr_rules"] == 0 and t["nat_gateways"] == 0 and t["app_tier_internet_http_code"] == "000")
+          raise SystemExit(0 if ok else "topology check failed")
+          PY
+
+      - name: "App: notes through the load balancer, spread across both AZs"
+        if: inputs.mode == 'rehearse'
+        run: |
+          base="http://$ALB_DNS"
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$base/ready")" = 200
+          created=0
+          for i in $(seq 1 20); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+              -d "{\"text\": \"rehearsal note $i\"}" "$base/api/notes")
+            [ "$code" = 201 ] && created=$((created + 1))
+          done
+          total=$(curl -fsS "$base/api/notes" | python3 -c 'import json,sys; print(json.load(sys.stdin)["total"])')
+          for _ in $(seq 1 40); do curl -fsS "$base/health" | python3 -c 'import json,sys; print(json.load(sys.stdin)["az"])'; done \
+            | sort | uniq -c | tee reports/az-spread.txt
+          zones=$(wc -l < reports/az-spread.txt)
+          bad=$(curl -s -o /dev/null -w '%{http_code}' -d 'not json' "$base/api/notes")
+          echo "{\"notes_created\": $created, \"notes_total\": $total, \"zones_serving\": $zones, \"invalid_note_status\": $bad}" \
+            | tee reports/app.json
+          test "$created" = 20 && test "$total" -ge 20 && test "$zones" = 2 && test "$bad" = 400
+
+      - name: "Drill: terminate an instance under traffic"
+        if: inputs.mode == 'rehearse'
+        run: |
+          base="http://$ALB_DNS"
+          # About 5 requests per second that touch the database, each logged with its status.
+          ( end=$((SECONDS + 420))
+            while (( SECONDS < end )); do
+              printf '%s %s\n' "$(date +%s.%N)" "$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$base/api/notes")"
+              sleep 0.2
+            done ) > reports/drill-requests.txt &
+          traffic=$!
+          sleep 20
+          victim=$FIRST_INSTANCE
+          t0=$(date +%s)
+          aws ec2 terminate-instances --instance-ids "$victim" > /dev/null
+          echo "terminated $victim at $t0"
+          healthy() { aws elbv2 describe-target-health --target-group-arn "$TG_ARN" \
+            --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy' && Target.Id!='$victim'])" --output text; }
+          # Back to full strength: two healthy targets, neither of them the victim.
+          until [ "$(healthy)" -ge 2 ]; do (( $(date +%s) - t0 > 600 )) && { echo "no replacement"; break; }; sleep 5; done
+          recovered=$(( $(date +%s) - t0 ))
+          wait "$traffic" || true
+          aws cloudwatch describe-alarm-history --alarm-name keystone-unhealthy-host --history-item-type StateUpdate \
+            --max-records 4 --query 'AlarmHistoryItems[].[Timestamp,HistorySummary]' --output text | tee reports/unhealthy-alarm-history.txt
+          python3 - "$t0" "$recovered" <<'PY' | tee reports/drill.json
+          import json, sys
+          t0, recovered = float(sys.argv[1]), int(sys.argv[2])
+          rows = [line.split() for line in open("reports/drill-requests.txt") if len(line.split()) == 2]
+          bad = [float(t) - t0 for t, code in rows if code != "200"]
+          print(json.dumps({
+              "requests": len(rows),
+              "non_200": len(bad),
+              "non_200_window_s": [round(min(bad), 1), round(max(bad), 1)] if bad else None,
+              "availability_pct": round(100 * (len(rows) - len(bad)) / max(len(rows), 1), 2),
+              "replacement_healthy_after_s": recovered,
+          }))
+          PY
+          python3 -c 'import json; d=json.load(open("reports/drill.json")); raise SystemExit(0 if d["replacement_healthy_after_s"] < 600 and d["availability_pct"] >= 95 else "drill failed")'
+
+      - name: Install k6 from Grafana's signed apt repository
+        if: inputs.mode == 'rehearse'
+        run: |
+          curl -fsSL https://dl.k6.io/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/k6-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/k6.list > /dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq k6
+          k6 version
+
+      - name: "Drill: load the tier until it scales out"
+        if: inputs.mode == 'rehearse'
+        run: |
+          group() { aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \
+            --query 'AutoScalingGroups[0].DesiredCapacity' --output text; }
+          healthy() { aws elbv2 describe-target-health --target-group-arn "$TG_ARN" \
+            --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text; }
+          before=$(group)
+          k6 run --quiet --summary-export reports/k6-scale.json -e ALB_DNS="$ALB_DNS" -e RATE=8 -e WORK_MS=300 \
+            -e DURATION=14m load/scale.js > reports/k6-scale.txt 2>&1 &
+          k6pid=$!
+          t0=$SECONDS; scaled=""; served=""
+          while (( SECONDS - t0 < 840 )); do
+            d=$(group); h=$(healthy)
+            echo "$(( SECONDS - t0 )) desired=$d healthy=$h" >> reports/scale-timeline.txt
+            [ -z "$scaled" ] && [ "$d" -gt "$before" ] && scaled=$(( SECONDS - t0 ))
+            [ -n "$scaled" ] && [ "$h" -gt "$before" ] && { served=$(( SECONDS - t0 )); break; }
+            sleep 15
+          done
+          kill -INT "$k6pid" 2>/dev/null || true; wait "$k6pid" || true
+          tail -5 reports/scale-timeline.txt
+          aws autoscaling describe-scaling-activities --auto-scaling-group-name "$ASG_NAME" --max-items 5 \
+            --query 'Activities[].[StartTime,Description]' --output text | tee reports/scaling-activities.txt
+          python3 - "$before" "${scaled:-null}" "${served:-null}" "$(group)" <<'PY' | tee reports/scale.json
+          import json, sys
+          before, scaled, served, after = sys.argv[1:]
+          k6 = {}
+          try:
+              m = json.load(open("reports/k6-scale.json"))["metrics"]
+              k6 = {"requests": m["http_reqs"]["count"], "failed_rate": round(m["http_req_failed"]["value"], 4),
+                    "p95_ms": round(m["http_req_duration"]["p(95)"])}
+          except Exception:
+              pass
+          print(json.dumps({"desired_before": int(before), "desired_after": int(after),
+                            "scale_out_decided_after_s": None if scaled == "null" else int(scaled),
+                            "new_capacity_healthy_after_s": None if served == "null" else int(served), "k6": k6}))
+          PY
+          test -n "$served"
+
+      - name: "Logs: ALB access logs and VPC flow-log rejects"
+        if: inputs.mode == 'rehearse'
+        run: |
+          # Best effort: ALB logs arrive every 5 minutes, flow logs within a few. Recorded, not gated.
+          alb=$(aws s3api list-objects-v2 --bucket "$ALB_LOGS_BUCKET" --prefix alb/AWSLogs/ --query 'KeyCount' --output text)
+          rej=$(aws logs filter-log-events --log-group-name /keystone/keystone/vpc-rejects --filter-pattern REJECT \
+            --query 'length(events)' --output text 2>/dev/null | awk '{s+=$1} END {print s+0}')
+          echo "{\"alb_access_log_objects\": ${alb:-0}, \"rejected_flow_records\": $rej}" | tee reports/logs.json
+
+      - name: Diagnostics on failure
+        if: failure() && inputs.mode == 'rehearse' && env.ASG_NAME != ''
+        run: |
+          aws elbv2 describe-target-health --target-group-arn "$TG_ARN" --output table || true
+          aws autoscaling describe-scaling-activities --auto-scaling-group-name "$ASG_NAME" --max-items 6 \
+            --query 'Activities[].[StartTime,StatusCode,Description,StatusMessage]' --output text || true
+          for i in $(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \
+                       --query 'AutoScalingGroups[0].Instances[].InstanceId' --output text); do
+            ./scripts/ssm-run.sh "$i" 'tail -30 /var/log/cloud-init-output.log; journalctl -u keystone-app --no-pager | tail -30' || true
+          done
+
+      # A fresh session for the teardown, in case the first one is near its limit.
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        if: always()
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: keystone-destroy-${{ github.run_id }}
+          mask-aws-account-id: true
+          role-duration-seconds: 3600
+
+      - name: Destroy and check for leftovers
+        if: always()
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          export TF_VAR_allowed_client_cidrs="${TF_VAR_allowed_client_cidrs:-[\"127.0.0.1/32\"]}" TF_VAR_expires_at="${TF_VAR_expires_at:-$(date -u +%F)}"
+          lock=""; [ "${{ inputs.mode }}" = destroy-only ] && lock="-lock=false"
+          start=$SECONDS
+          terraform destroy -input=false -auto-approve -no-color $lock > ../reports/terraform-destroy.log || true
+          echo "DESTROY_SECONDS=$(( SECONDS - start ))" >> "$GITHUB_ENV"
+          tail -1 ../reports/terraform-destroy.log
+          left=$(terraform state list 2>/dev/null | wc -l)
+          # Ask each service directly, by tag or by name, for anything from any run.
+          p="Name=tag:Project,Values=keystone"
+          n() { "$@" --output text | awk '{s+=$1} END {print s+0}'; }
+          instances=$(n aws ec2 describe-instances --filters "$p" Name=instance-state-name,Values=pending,running,stopping,stopped --query 'length(Reservations)')
+          vpcs=$(n aws ec2 describe-vpcs --filters "$p" --query 'length(Vpcs)')
+          volumes=$(n aws ec2 describe-volumes --filters "$p" --query 'length(Volumes)')
+          templates=$(n aws ec2 describe-launch-templates --filters "$p" --query 'length(LaunchTemplates)')
+          lbs=$(n aws elbv2 describe-load-balancers --query "length(LoadBalancers[?LoadBalancerName=='keystone'])")
+          tgs=$(n aws elbv2 describe-target-groups --query "length(TargetGroups[?starts_with(TargetGroupName, 'keystone')])")
+          asgs=$(n aws autoscaling describe-auto-scaling-groups --query "length(AutoScalingGroups[?starts_with(AutoScalingGroupName, 'keystone')])")
+          dbs=$(n aws rds describe-db-instances --query "length(DBInstances[?DBInstanceIdentifier=='keystone'])")
+          secrets=$(n aws secretsmanager list-secrets --filters Key=owning-service,Values=rds --query "length(SecretList[?contains(Description || '', ':db:keystone')])")
+          buckets=$(n aws s3api list-buckets --query "length(Buckets[?starts_with(Name, 'keystone-')])")
+          loggroups=$(( $(n aws logs describe-log-groups --log-group-name-prefix /keystone/ --query 'length(logGroups)') + \
+                        $(n aws logs describe-log-groups --log-group-name-prefix /aws/rds/instance/keystone/ --query 'length(logGroups)') ))
+          alarms=$(n aws cloudwatch describe-alarms --alarm-name-prefix keystone- --query 'length(MetricAlarms)')
+          roles=$(n aws iam list-roles --query "length(Roles[?starts_with(RoleName, 'keystone-')])")
+          python3 - <<PY | tee ../reports/residual.json
+          import json
+          print(json.dumps(dict(terraform_state_resources=$left, instances=$instances, vpcs=$vpcs, volumes=$volumes,
+              launch_templates=$templates, load_balancers=$lbs, target_groups=$tgs, auto_scaling_groups=$asgs,
+              db_instances=$dbs, db_secrets=$secrets, buckets=$buckets, log_groups=$loggroups, alarms=$alarms, iam_roles=$roles)))
+          PY
+          total=$(python3 -c 'import json; print(sum(json.load(open("../reports/residual.json")).values()))')
+          if [ "${{ inputs.mode }}" = destroy-only ] && [ "$left" = 0 ]; then
+            aws s3 rm "s3://${{ vars.TF_STATE_BUCKET }}/keystone/terraform.tfstate.tflock" || true
+          fi
+          test "$total" = 0
+
+      - name: Summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          def load(p):
+              try:
+                  return json.load(open(p))
+              except Exception:
+                  return None
+          e = os.environ.get
+          print("### Keystone rehearsal (ALB + Auto Scaling + RDS PostgreSQL)")
+          print(f"- apply {e('APPLY_SECONDS', '?')} s (ends when two targets are healthy)")
+          for name, path in [("topology", "reports/topology.json"), ("app", "reports/app.json"),
+                             ("instance kill", "reports/drill.json"), ("scale-out", "reports/scale.json"),
+                             ("logs", "reports/logs.json")]:
+              if (d := load(path)) is not None:
+                  print(f"- {name}: `{json.dumps(d)}`")
+          if z := load("reports/residual.json"):
+              print(f"- destroy {e('DESTROY_SECONDS', '?')} s; leftovers `{json.dumps(z)}`")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: keystone-rehearsal
+          path: |
+            reports/
+            !reports/terraform-*.log
+          retention-days: 30
