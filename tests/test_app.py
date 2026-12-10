@@ -105,5 +105,10 @@ def test_unknown_paths_are_404(serve):
     assert call(base + "/health", b"{}")[0] == 404
 
 
-def test_identity_outside_ec2_is_local():
+def test_identity_outside_ec2_is_local(monkeypatch):
+    # CI runners can themselves be EC2 instances, so make the metadata service unreachable explicitly.
+    def unreachable(*_args, **_kwargs):
+        raise OSError("no instance metadata service")
+
+    monkeypatch.setattr(app.urllib.request, "urlopen", unreachable)
     assert app.instance_identity(timeout=0.2) == {"instance": "local", "az": "local"}
