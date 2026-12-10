@@ -137,7 +137,16 @@ jobs:
         if: inputs.mode == 'rehearse'
         run: |
           base="http://$ALB_DNS"
-          test "$(curl -s -o /dev/null -w '%{http_code}' "$base/ready")" = 200
+          # A new load balancer's DNS name and listener can lag the healthy targets by a minute or two;
+          # wait for /ready (a real PostgreSQL round trip) and print every attempt, so a failure shows its cause.
+          ready=""
+          for i in $(seq 1 36); do
+            code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$base/ready" || true)
+            echo "ready attempt $i: HTTP ${code:-none} (DNS: $(getent hosts "$ALB_DNS" | awk '{print $1}' | head -1))"
+            [ "$code" = 200 ] && { ready=yes; break; }
+            sleep 5
+          done
+          test "$ready" = yes
           created=0
           for i in $(seq 1 20); do
             code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
